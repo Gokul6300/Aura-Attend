@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+mini/
+*.onnx
+ai_worker/models/*.pt
+ai_worker/models/*.onnx
+!ai_worker/models/.gitkeep
+frontend/node_modules/
+frontend/dist/
+.vite/
+.env
+.env.local
+.vscode/
+.idea/
+.DS_Store

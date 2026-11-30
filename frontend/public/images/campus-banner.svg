@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="800" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111218"/>
+      <stop offset="50%" stop-color="#171929"/>
+      <stop offset="100%" stop-color="#0C1720"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="150" y1="60" x2="650" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="420" rx="20" fill="url(#bg)"/>
+  <circle cx="630" cy="95" r="140" fill="url(#glow)"/>
+  <rect x="110" y="180" width="580" height="175" rx="8" fill="#181A24" stroke="#2D3148" stroke-width="2"/>
+  <polygon points="400,90 140,180 660,180" fill="#1E2133" stroke="#6366F1" stroke-opacity="0.55" stroke-width="2"/>
+  <rect x="350" y="250" width="100" height="105" rx="6" fill="#0F111A" stroke="#06B6D4" stroke-opacity="0.5"/>
+  <g fill="#6366F1" fill-opacity="0.35">
+    <rect x="155" y="210" width="44" height="58" rx="4"/><rect x="220" y="210" width="44" height="58" rx="4"/>
+    <rect x="285" y="210" width="44" height="58" rx="4"/><rect x="471" y="210" width="44" height="58" rx="4"/>
+    <rect x="536" y="210" width="44" height="58" rx="4"/><rect x="601" y="210" width="44" height="58" rx="4"/>
+  </g>
+  <rect x="70" y="355" width="660" height="8" rx="4" fill="#272A3A"/>
+  <text x="400" y="156" text-anchor="middle" fill="#E4E4E7" font-family="Inter, sans-serif" font-size="16" font-weight="600" letter-spacing="3">ACADEMIC BLOCK &amp; INNOVATION CENTER</text>
+</svg>
