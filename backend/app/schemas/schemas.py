@@ -116,6 +116,11 @@ class PresenceHeartbeatRequest(BaseModel):
     intervals: List[PresenceIntervalItem] = []
 
 
+class MobileScanFrameRequest(BaseModel):
+    image_b64: str
+    camera_id: Optional[str] = "MOBILE_CAM"
+
+
 class ManualAttendancePatch(BaseModel):
     status: str
     reason: str = "Teacher verification"

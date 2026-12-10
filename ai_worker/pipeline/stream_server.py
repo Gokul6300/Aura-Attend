@@ -28,10 +28,10 @@ def start_stream_server(orchestrator, port: int = 8090) -> ThreadingHTTPServer:
             return
 
         def _send_cors_headers(self):
-            self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Worker-Key")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
 
         def _send_json(self, data: dict, status: int = 200):
             body = json.dumps(data).encode("utf-8")
@@ -62,6 +62,7 @@ def start_stream_server(orchestrator, port: int = 8090) -> ThreadingHTTPServer:
                     }
                 self._send_json({
                     "worker_online": True,
+                    "mobile_scan_ready": True,
                     "models": {
                         "insightface_arcface": orchestrator.recognizer.ready,
                         "yolo_face": orchestrator.detector.yolo_model is not None,
@@ -126,15 +127,36 @@ def start_stream_server(orchestrator, port: int = 8090) -> ThreadingHTTPServer:
 
         def do_POST(self):
             parsed = urlparse(self.path)
-            if parsed.path == "/enroll":
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    self._send_json({"error": "Invalid JSON body"}, status=400)
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json({"error": "Invalid JSON body"}, status=400)
+                return
+
+            if parsed.path == "/extract-faces":
+                image_b64 = payload.get("image_b64")
+                if not image_b64:
+                    self._send_json({"error": "image_b64 is required"}, status=400)
                     return
 
+                try:
+                    img_bytes = base64.b64decode(image_b64.split(",")[-1])
+                    frame = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                except Exception as exc:
+                    self._send_json({"error": f"Invalid image_b64: {exc}"}, status=400)
+                    return
+
+                if frame is None or frame.size == 0:
+                    self._send_json({"error": "Could not decode image frame"}, status=422)
+                    return
+
+                result = orchestrator.extract_faces_from_frame(frame)
+                self._send_json(result)
+                return
+
+            if parsed.path == "/enroll":
                 student_id = payload.get("student_id")
                 camera_id = payload.get("camera_id", "CAM_101")
                 pose_label = payload.get("pose_label", "frontal")
@@ -182,5 +204,5 @@ def start_stream_server(orchestrator, port: int = 8090) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("0.0.0.0", port), WorkerHTTPHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    logger.info("Live Snapshot/MJPEG & Diagnostics server running on http://localhost:%d", port)
+    logger.info("Live Snapshot/Mobile-Scan & Diagnostics server running on http://localhost:%d", port)
     return server

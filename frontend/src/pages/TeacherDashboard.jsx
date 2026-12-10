@@ -111,7 +111,6 @@ export default function TeacherDashboard() {
     if (selectedClass?.id) loadClassDetails(selectedClass.id);
   }, [selectedClass?.id, loadClassDetails]);
 
-  // Real-time WebSocket for both initial recognition & live presence duration heartbeats
   useEffect(() => {
     if (wsRef.current) {
       wsRef.current.close();
@@ -171,7 +170,7 @@ export default function TeacherDashboard() {
   }, [activeSession?.id, activeSession?.status]);
 
   const handleStartSession = async () => {
-    if (!selectedClass) return;
+    if (!selectedClass) return null;
     setSpoofCount(0);
     const res = await apiRequest('/api/sessions/start', {
       method: 'POST',
@@ -182,7 +181,17 @@ export default function TeacherDashboard() {
     setSessionRecords(detail.records);
     setSessionRoster(detail.roster);
     await loadClassDetails(selectedClass.id);
+    return res;
   };
+
+  const handleMobileScanSync = useCallback((scanRes) => {
+    if (scanRes?.session) setActiveSession(scanRes.session);
+    if (Array.isArray(scanRes?.records)) setSessionRecords(scanRes.records);
+    if (Array.isArray(scanRes?.roster)) setSessionRoster(scanRes.roster);
+    if (scanRes?.spoofs_in_frame > 0) {
+      setSpoofCount((c) => c + scanRes.spoofs_in_frame);
+    }
+  }, []);
 
   const handleStopSession = async () => {
     if (!activeSession) return;
@@ -281,7 +290,7 @@ export default function TeacherDashboard() {
   const tabMeta = {
     overview: { title: 'Teacher Overview', sub: `Assigned courses & analytics for ${user?.full_name}` },
     attendance: { title: 'Attendance Records & Reports', sub: 'Period logs, time-in-frame history, manual overrides & PDF report preview' },
-    live: { title: 'Live AI Camera Monitoring', sub: 'Real-time recognition, live frame presence timer & period acceptance' },
+    live: { title: 'Live AI Camera', sub: 'Fast mobile phone scanning or desktop CCTV monitoring with 1-tap attendance lock' },
     request: { title: 'Request New Student', sub: 'Submit student additions for Admin approval & track request status' },
   };
 
@@ -293,29 +302,30 @@ export default function TeacherDashboard() {
       pageTitle={tabMeta[activeTab].title}
       pageSubtitle={tabMeta[activeTab].sub}
     >
+      {/* Mobile-friendly horizontally scrollable class selector */}
       {activeTab !== 'request' && classes.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+          <div className="flex gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible">
             {classes.map((cls) => {
               const active = selectedClass?.id === cls.id;
               return (
                 <button
                   key={cls.id}
                   onClick={() => { setSelectedClass(cls); setInspectedSession(null); setInspectedData(null); }}
-                  className={`px-4 py-2.5 rounded-xl border text-left transition-all ${
+                  className={`shrink-0 px-3.5 py-2 rounded-xl border text-left transition-all ${
                     active ? 'bg-indigo-500/15 border-indigo-500/50 text-white' : 'bg-surface border-zinc-800 text-zinc-400 hover:border-zinc-700'
                   }`}
                 >
-                  <span className="text-xs font-mono text-cyan-400 block">
+                  <span className="text-[11px] font-mono text-cyan-400 block">
                     {cls.course_code} ({cls.slot_type || 'Theory'}) &middot; {cls.camera_id}
                   </span>
-                  <span className="text-sm font-medium">{cls.course_name}</span>
+                  <span className="text-xs sm:text-sm font-medium whitespace-nowrap">{cls.course_name}</span>
                 </button>
               );
             })}
           </div>
-          {selectedClass && (
-            <button onClick={() => setReportModalOpen(true)} className="btn-ghost text-xs">
+          {selectedClass && activeTab !== 'live' && (
+            <button onClick={() => setReportModalOpen(true)} className="btn-ghost text-xs shrink-0 self-start sm:self-auto">
               <FileText className="w-4 h-4 text-cyan-400" /> Monthly PDF Preview &amp; Export
             </button>
           )}
@@ -324,11 +334,11 @@ export default function TeacherDashboard() {
 
       {activeTab === 'overview' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="glass-card p-5"><p className="text-xs text-zinc-400">Assigned Classes</p><p className="text-3xl font-bold text-white mt-1.5">{classes.length}</p><p className="text-xs text-zinc-500 mt-1">Theory &amp; Practical courses</p></div>
-            <div className="glass-card p-5"><p className="text-xs text-zinc-400">Periods Conducted</p><p className="text-3xl font-bold text-cyan-400 mt-1.5">{overviewData.total_sessions}</p><p className="text-xs text-zinc-500 mt-1">Logged in PostgreSQL</p></div>
-            <div className="glass-card p-5"><p className="text-xs text-zinc-400">Pending Face Reviews</p><p className="text-3xl font-bold text-amber-400 mt-1.5">{overviewData.pending_reviews}</p><p className="text-xs text-zinc-500 mt-1">Medium-confidence queue</p></div>
-            <div className="glass-card p-5"><p className="text-xs text-zinc-400">Student Enquiries</p><p className="text-3xl font-bold text-indigo-400 mt-1.5">{pendingEnquiryCount}</p><p className="text-xs text-zinc-500 mt-1">Awaiting your review</p></div>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="glass-card p-4 sm:p-5"><p className="text-xs text-zinc-400">Assigned Classes</p><p className="text-2xl sm:text-3xl font-bold text-white mt-1.5">{classes.length}</p><p className="text-[11px] text-zinc-500 mt-1">Theory &amp; Practical</p></div>
+            <div className="glass-card p-4 sm:p-5"><p className="text-xs text-zinc-400">Periods Conducted</p><p className="text-2xl sm:text-3xl font-bold text-cyan-400 mt-1.5">{overviewData.total_sessions}</p><p className="text-[11px] text-zinc-500 mt-1">Logged in PostgreSQL</p></div>
+            <div className="glass-card p-4 sm:p-5"><p className="text-xs text-zinc-400">Pending Reviews</p><p className="text-2xl sm:text-3xl font-bold text-amber-400 mt-1.5">{overviewData.pending_reviews}</p><p className="text-[11px] text-zinc-500 mt-1">Borderline queue</p></div>
+            <div className="glass-card p-4 sm:p-5"><p className="text-xs text-zinc-400">Enquiries</p><p className="text-2xl sm:text-3xl font-bold text-indigo-400 mt-1.5">{pendingEnquiryCount}</p><p className="text-[11px] text-zinc-500 mt-1">Awaiting review</p></div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -362,7 +372,7 @@ export default function TeacherDashboard() {
 
       {activeTab === 'attendance' && (
         <div className="space-y-6">
-          <div className="glass-card p-6 space-y-4">
+          <div className="glass-card p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-semibold text-white flex items-center gap-2">
@@ -443,7 +453,7 @@ export default function TeacherDashboard() {
             </div>
           </div>
 
-          <div className="glass-card p-6 space-y-4">
+          <div className="glass-card p-5 sm:p-6 space-y-4">
             <h3 className="text-base font-semibold text-white flex items-center gap-2"><MessageSquare className="w-4 h-4 text-indigo-400" /> Student Attendance Enquiries ({enquiries.length})</h3>
             {enquiries.length === 0 ? (
               <p className="text-xs text-zinc-500 py-4">No attendance enquiries submitted by students yet.</p>
@@ -486,6 +496,7 @@ export default function TeacherDashboard() {
           onManualMark={(stuId, st) => handleManualMark(stuId, st)}
           onAcceptPeriod={handleAcceptPeriod}
           onOpenEnroll={() => setEnrollModalOpen(true)}
+          onMobileScanSync={handleMobileScanSync}
           periodLabel={periodLabel}
           setPeriodLabel={setPeriodLabel}
           slotNumber={slotNumber}

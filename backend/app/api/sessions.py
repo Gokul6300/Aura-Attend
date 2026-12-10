@@ -1,10 +1,20 @@
+import asyncio
 import json
+import os
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 import redis.asyncio as aioredis
+
+try:
+    import httpx
+except ImportError:
+    httpx = None
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -15,10 +25,153 @@ from app.models.models import (
 )
 from app.schemas.schemas import (
     StartSessionRequest, AIIngestRequest, PresenceHeartbeatRequest,
-    ManualAttendancePatch, ManualMarkStudentRequest, TeacherAcceptanceRequest
+    MobileScanFrameRequest, ManualAttendancePatch, ManualMarkStudentRequest,
+    TeacherAcceptanceRequest
 )
 
 router = APIRouter(prefix="/api/sessions", tags=["Attendance Sessions & AI Ingest"])
+
+
+def _resolve_ai_worker_url() -> str:
+    configured = os.getenv("AI_WORKER_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    # Inside Docker Desktop on Windows/Mac, host.docker.internal reaches the local laptop worker
+    if os.path.exists("/.dockerenv"):
+        return "http://host.docker.internal:8090"
+    return "http://localhost:8090"
+
+
+def _post_json_urllib(url: str, payload: dict, timeout: float = 8.0) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+async def _call_worker_extract_faces(image_b64: str) -> dict:
+    base_url = _resolve_ai_worker_url()
+    target_url = f"{base_url}/extract-faces"
+    body = {"image_b64": image_b64}
+
+    if httpx is not None:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(target_url, json=body)
+                if resp.status_code != 200:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"AI Worker returned HTTP {resp.status_code}: {resp.text[:160]}",
+                    )
+                return resp.json()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"AI Vision Engine unreachable at {base_url}. Ensure AI_WORKER_URL is set and worker is running ({exc}).",
+            )
+
+    try:
+        return await asyncio.to_thread(_post_json_urllib, target_url, body, 8.0)
+    except urllib.error.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"AI Worker HTTP {exc.code}")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"AI Vision Engine unreachable at {base_url}. Ensure AI_WORKER_URL is set and worker is running ({exc}).",
+        )
+
+
+async def _build_session_state(
+    sess: AttendanceSession,
+    db: AsyncSession,
+    redis: aioredis.Redis,
+) -> dict:
+    enrolled_students = (
+        await db.execute(
+            select(User)
+            .join(ClassEnrollment, ClassEnrollment.student_id == User.id)
+            .where(ClassEnrollment.class_id == sess.class_id)
+            .order_by(User.identifier_code.asc())
+        )
+    ).scalars().all()
+
+    existing_records = (
+        await db.execute(
+            select(AttendanceRecord, User)
+            .join(User, AttendanceRecord.student_id == User.id)
+            .where(AttendanceRecord.session_id == sess.id)
+            .order_by(AttendanceRecord.check_in_time.desc())
+        )
+    ).all()
+
+    live_in_frame = set()
+    if sess.status == "live":
+        for r, _ in existing_records:
+            flag = await redis.get(f"presence:in_frame:{sess.id}:{r.student_id}")
+            if flag == "1":
+                live_in_frame.add(str(r.student_id))
+
+    rec_by_student = {str(r.student_id): r for r, _ in existing_records}
+    records_list = [
+        {
+            "id": str(r.id),
+            "student_id": str(u.id),
+            "student_name": u.full_name,
+            "identifier_code": u.identifier_code,
+            "status": r.status,
+            "check_in_time": r.check_in_time.isoformat(),
+            "last_seen_time": (r.last_seen_time or r.check_in_time).isoformat() if r.check_in_time else None,
+            "presence_seconds": int(r.presence_seconds or 0),
+            "presence_intervals": r.presence_intervals or [],
+            "in_frame": str(u.id) in live_in_frame,
+            "confidence_score": round(r.confidence_score, 3),
+            "liveness_score": round(r.liveness_score, 3),
+            "verification_method": r.verification_method,
+            "snapshot_b64": r.snapshot_b64,
+        }
+        for r, u in existing_records
+    ]
+
+    roster = []
+    for stu in enrolled_students:
+        r = rec_by_student.get(str(stu.id))
+        roster.append({
+            "student_id": str(stu.id),
+            "student_name": stu.full_name,
+            "identifier_code": stu.identifier_code,
+            "record_id": str(r.id) if r else None,
+            "status": r.status if r else "not_detected",
+            "check_in_time": r.check_in_time.isoformat() if r else None,
+            "last_seen_time": (r.last_seen_time or r.check_in_time).isoformat() if r else None,
+            "presence_seconds": int(r.presence_seconds or 0) if r else 0,
+            "presence_intervals": (r.presence_intervals or []) if r else [],
+            "in_frame": str(stu.id) in live_in_frame,
+            "confidence_score": round(r.confidence_score, 3) if r else 0.0,
+            "verification_method": r.verification_method if r else None,
+        })
+
+    return {
+        "session": {
+            "id": str(sess.id),
+            "class_id": str(sess.class_id),
+            "camera_id": sess.camera_id,
+            "session_date": sess.session_date.isoformat(),
+            "slot_number": sess.slot_number,
+            "period_label": sess.period_label,
+            "status": sess.status,
+            "teacher_accepted": sess.teacher_accepted,
+            "accepted_at": sess.accepted_at.isoformat() if sess.accepted_at else None,
+        },
+        "records": records_list,
+        "roster": roster,
+    }
 
 
 @router.get("/class/{class_id}")
@@ -82,86 +235,7 @@ async def get_session_records(
     if current_user.role == "teacher" and sess.teacher_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized for this session.")
 
-    enrolled_students = (
-        await db.execute(
-            select(User)
-            .join(ClassEnrollment, ClassEnrollment.student_id == User.id)
-            .where(ClassEnrollment.class_id == sess.class_id)
-            .order_by(User.identifier_code.asc())
-        )
-    ).scalars().all()
-
-    existing_records = (
-        await db.execute(
-            select(AttendanceRecord, User)
-            .join(User, AttendanceRecord.student_id == User.id)
-            .where(AttendanceRecord.session_id == session_id)
-            .order_by(AttendanceRecord.check_in_time.desc())
-        )
-    ).all()
-
-    # Check Redis for who is actively in-frame right now (TTL 10s set by worker heartbeats)
-    live_in_frame = set()
-    if sess.status == "live":
-        for r, _ in existing_records:
-            flag = await redis.get(f"presence:in_frame:{session_id}:{r.student_id}")
-            if flag == "1":
-                live_in_frame.add(str(r.student_id))
-
-    rec_by_student = {str(r.student_id): r for r, _ in existing_records}
-    records_list = [
-        {
-            "id": str(r.id),
-            "student_id": str(u.id),
-            "student_name": u.full_name,
-            "identifier_code": u.identifier_code,
-            "status": r.status,
-            "check_in_time": r.check_in_time.isoformat(),
-            "last_seen_time": (r.last_seen_time or r.check_in_time).isoformat() if r.check_in_time else None,
-            "presence_seconds": int(r.presence_seconds or 0),
-            "presence_intervals": r.presence_intervals or [],
-            "in_frame": str(u.id) in live_in_frame,
-            "confidence_score": round(r.confidence_score, 3),
-            "liveness_score": round(r.liveness_score, 3),
-            "verification_method": r.verification_method,
-            "snapshot_b64": r.snapshot_b64,
-        }
-        for r, u in existing_records
-    ]
-
-    roster = []
-    for stu in enrolled_students:
-        r = rec_by_student.get(str(stu.id))
-        roster.append({
-            "student_id": str(stu.id),
-            "student_name": stu.full_name,
-            "identifier_code": stu.identifier_code,
-            "record_id": str(r.id) if r else None,
-            "status": r.status if r else "not_detected",
-            "check_in_time": r.check_in_time.isoformat() if r else None,
-            "last_seen_time": (r.last_seen_time or r.check_in_time).isoformat() if r else None,
-            "presence_seconds": int(r.presence_seconds or 0) if r else 0,
-            "presence_intervals": (r.presence_intervals or []) if r else [],
-            "in_frame": str(stu.id) in live_in_frame,
-            "confidence_score": round(r.confidence_score, 3) if r else 0.0,
-            "verification_method": r.verification_method if r else None,
-        })
-
-    return {
-        "session": {
-            "id": str(sess.id),
-            "class_id": str(sess.class_id),
-            "camera_id": sess.camera_id,
-            "session_date": sess.session_date.isoformat(),
-            "slot_number": sess.slot_number,
-            "period_label": sess.period_label,
-            "status": sess.status,
-            "teacher_accepted": sess.teacher_accepted,
-            "accepted_at": sess.accepted_at.isoformat() if sess.accepted_at else None,
-        },
-        "records": records_list,
-        "roster": roster,
-    }
+    return await _build_session_state(sess, db, redis)
 
 
 @router.post("/start")
@@ -231,6 +305,197 @@ async def stop_attendance_session(
     await redis.delete(f"camera:active_session:{sess.camera_id}")
     await db.commit()
     return {"status": sess.status, "session_id": str(sess.id)}
+
+
+@router.post("/{session_id}/mobile-scan")
+async def mobile_scan_frame(
+    session_id: UUID,
+    payload: MobileScanFrameRequest,
+    current_user: User = Depends(require_roles(["teacher", "admin"])),
+    db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
+):
+    """Single-hop fast mobile scanner: extracts faces via AI worker, matches in pgvector,
+    updates attendance & presence duration, and returns overlay bboxes + updated roster in one round-trip."""
+    t0 = time.perf_counter()
+
+    sess = (await db.execute(select(AttendanceSession).where(AttendanceSession.id == session_id))).scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if current_user.role == "teacher" and sess.teacher_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized for this session.")
+    if sess.teacher_accepted:
+        raise HTTPException(status_code=409, detail="This period is already locked.")
+
+    worker_res = await _call_worker_extract_faces(payload.image_b64)
+    raw_faces = worker_res.get("faces", [])
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+    matched_faces = []
+    newly_detected = []
+    spoofs_in_frame = 0
+    changed_db = False
+
+    match_query = text(
+        """
+        SELECT fe.student_id, u.full_name, u.identifier_code,
+               1 - (fe.embedding <=> CAST(:vec AS vector)) AS similarity
+        FROM face_embeddings fe
+        JOIN users u ON u.id = fe.student_id
+        ORDER BY fe.embedding <=> CAST(:vec AS vector)
+        LIMIT 1
+        """
+    )
+
+    for face in raw_faces:
+        bbox_norm = face.get("bbox_norm", [0, 0, 0, 0])
+        is_live = bool(face.get("is_live", True))
+        liveness_score = float(face.get("liveness_score", 0.0))
+
+        if not is_live:
+            spoofs_in_frame += 1
+            matched_faces.append({
+                "bbox_norm": bbox_norm,
+                "state": "spoof",
+                "label": f"Spoof ({liveness_score:.2f})",
+                "liveness_score": round(liveness_score, 3),
+            })
+            await redis.publish(
+                f"session:events:{session_id}",
+                json.dumps({
+                    "event": "spoof_blocked",
+                    "camera_id": payload.camera_id or "MOBILE_CAM",
+                    "liveness_score": round(liveness_score, 3),
+                }),
+            )
+            continue
+
+        embedding = face.get("embedding")
+        if not embedding or len(embedding) != 512:
+            matched_faces.append({
+                "bbox_norm": bbox_norm,
+                "state": "unknown",
+                "label": "Scanning...",
+            })
+            continue
+
+        vector_str = "[" + ",".join(f"{float(x):.6f}" for x in embedding) + "]"
+        row = (await db.execute(match_query, {"vec": vector_str})).first()
+        if not row:
+            matched_faces.append({
+                "bbox_norm": bbox_norm,
+                "state": "unknown",
+                "label": "Unenrolled",
+            })
+            continue
+
+        student_id, full_name, usn, similarity = row
+        similarity = float(similarity)
+
+        if similarity >= settings.SIMILARITY_HIGH_THRESHOLD:
+            rec_status = "present"
+            state = "present"
+            snapshot = None
+        elif similarity >= settings.SIMILARITY_REVIEW_THRESHOLD:
+            rec_status = "needs_review"
+            state = "needs_review"
+            snapshot = face.get("crop_b64")
+        else:
+            matched_faces.append({
+                "bbox_norm": bbox_norm,
+                "state": "unknown",
+                "label": "Unknown",
+                "confidence": round(similarity, 3),
+            })
+            continue
+
+        existing = (
+            await db.execute(
+                select(AttendanceRecord).where(
+                    AttendanceRecord.session_id == session_id,
+                    AttendanceRecord.student_id == student_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+        if not existing:
+            record = AttendanceRecord(
+                session_id=session_id,
+                student_id=student_id,
+                status=rec_status,
+                check_in_time=now_utc,
+                last_seen_time=now_utc,
+                presence_seconds=1,
+                presence_intervals=[{"start": now_iso, "end": now_iso}],
+                confidence_score=similarity,
+                liveness_score=liveness_score,
+                camera_id=payload.camera_id or "MOBILE_CAM",
+                verification_method="mobile_ai",
+                snapshot_b64=snapshot,
+            )
+            db.add(record)
+            changed_db = True
+            newly_detected.append({"student_id": str(student_id), "student_name": full_name, "status": rec_status})
+            presence_secs = 1
+        else:
+            prev_last = existing.last_seen_time or existing.check_in_time or now_utc
+            if prev_last.tzinfo is None:
+                prev_last = prev_last.replace(tzinfo=timezone.utc)
+            delta = max(0.0, (now_utc - prev_last).total_seconds())
+            intervals = list(existing.presence_intervals or [])
+
+            if delta <= 8.0:
+                add_sec = max(1, int(round(delta))) if delta >= 0.8 else 0
+                existing.presence_seconds = int(existing.presence_seconds or 0) + add_sec
+                if intervals:
+                    intervals[-1] = {"start": intervals[-1]["start"], "end": now_iso}
+                else:
+                    intervals.append({"start": existing.check_in_time.isoformat(), "end": now_iso})
+            else:
+                existing.presence_seconds = int(existing.presence_seconds or 0) + 1
+                intervals.append({"start": now_iso, "end": now_iso})
+
+            existing.last_seen_time = now_utc
+            existing.presence_intervals = intervals
+            if similarity > (existing.confidence_score or 0.0):
+                existing.confidence_score = similarity
+            if existing.status == "needs_review" and rec_status == "present":
+                existing.status = "present"
+                existing.snapshot_b64 = None
+            existing.updated_at = now_utc
+            changed_db = True
+            presence_secs = int(existing.presence_seconds or 1)
+            rec_status = existing.status
+
+        await redis.setex(f"presence:in_frame:{session_id}:{student_id}", 10, "1")
+        matched_faces.append({
+            "bbox_norm": bbox_norm,
+            "state": state,
+            "student_id": str(student_id),
+            "student_name": full_name,
+            "identifier_code": usn,
+            "label": f"{full_name} ({int(round(similarity * 100))}%)",
+            "confidence": round(similarity, 3),
+            "presence_seconds": presence_secs,
+        })
+
+    if changed_db:
+        await db.commit()
+
+    state_bundle = await _build_session_state(sess, db, redis)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    return {
+        "processing_ms": elapsed_ms,
+        "worker_ms": worker_res.get("worker_ms", 0),
+        "faces": matched_faces,
+        "newly_detected": newly_detected,
+        "spoofs_in_frame": spoofs_in_frame,
+        "records": state_bundle["records"],
+        "roster": state_bundle["roster"],
+        "session": state_bundle["session"],
+    }
 
 
 @router.post("/ai-ingest")
@@ -355,7 +620,6 @@ async def update_student_presence(
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
-    """Persists real-time frame presence duration & from-to intervals and broadcasts over WebSocket."""
     rec = (
         await db.execute(
             select(AttendanceRecord).where(

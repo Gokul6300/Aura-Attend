@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Dict, Optional
@@ -20,12 +21,14 @@ from pipeline.stream_server import start_stream_server
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("ai_worker")
 
-ABSENCE_GAP_SECONDS = 6.0   # Close active interval if face is missing for 6 seconds
-HEARTBEAT_INTERVAL_SEC = 2.0  # Sync real-time duration & from-to timestamps every 2 seconds
+ABSENCE_GAP_SECONDS = 6.0
+HEARTBEAT_INTERVAL_SEC = 2.0
 
 
-def encode_crop_b64(crop) -> str:
-    _, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+def encode_crop_b64(crop, quality: int = 68) -> str:
+    if crop is None or crop.size == 0:
+        return ""
+    _, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return base64.b64encode(buf.tobytes()).decode("utf-8")
 
 
@@ -43,13 +46,14 @@ def fmt_mmss(total_seconds: int) -> str:
 
 
 class AttendanceAIOrchestrator:
-    def __init__(self):
+    def __init__(self, start_cameras: bool = True):
         self.redis = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
         self.http = httpx.Client(
             base_url=settings.BACKEND_API_URL,
             headers={"X-Worker-Key": settings.WORKER_API_KEY},
             timeout=6.0,
         )
+        self._inference_lock = threading.Lock()
         self.recognizer = ArcFaceRecognizer(pack_name=settings.INSIGHTFACE_PACK)
         self.detector = FaceDetector(
             yolo_model_path=settings.YOLO_MODEL_PATH,
@@ -72,23 +76,70 @@ class AttendanceAIOrchestrator:
         self.trackers: Dict[str, MultiFaceTracker] = {}
         self._last_session_by_cam: Dict[str, str] = {}
         self._last_frame_ts: Dict[str, float] = {}
-        # Real-time frame presence tracker: session_id -> student_id -> presence dict
         self._presence: Dict[str, Dict[str, dict]] = {}
 
-        for cam_id, source in settings.parsed_cameras().items():
-            self.cameras[cam_id] = CameraStreamWorker(
-                camera_id=cam_id,
-                source=source,
-                redis_client=self.redis,
-                target_fps=20,
-            )
-            self.trackers[cam_id] = MultiFaceTracker()
+        if start_cameras:
+            for cam_id, source in settings.parsed_cameras().items():
+                self.cameras[cam_id] = CameraStreamWorker(
+                    camera_id=cam_id,
+                    source=source,
+                    redis_client=self.redis,
+                    target_fps=20,
+                )
+                self.trackers[cam_id] = MultiFaceTracker()
 
     def get_active_session(self, camera_id: str) -> Optional[str]:
         try:
             return self.redis.get(f"camera:active_session:{camera_id}")
         except Exception:
             return None
+
+    def extract_faces_from_frame(self, frame) -> dict:
+        """Fast single-pass face extraction for mobile camera scanning."""
+        t0 = time.perf_counter()
+        h, w = frame.shape[:2]
+        if max(h, w) > 640:
+            scale = 640.0 / max(h, w)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+            h, w = frame.shape[:2]
+
+        ai_frame = enhance_classroom_lighting(frame)
+        with self._inference_lock:
+            detections = self.detector.detect(ai_frame, insightface_app=self.recognizer.app)
+
+        faces_out = []
+        for det in detections:
+            x1, y1, x2, y2 = det.bbox
+            bbox_norm = [
+                round(max(0.0, x1 / float(w)), 4),
+                round(max(0.0, y1 / float(h)), 4),
+                round(min(1.0, x2 / float(w)), 4),
+                round(min(1.0, y2 / float(h)), 4),
+            ]
+            is_live, liveness_score = self.liveness.verify(det.crop)
+            embedding = None
+            crop_b64 = ""
+            if is_live:
+                if det.embedding is not None:
+                    embedding = det.embedding
+                else:
+                    with self._inference_lock:
+                        embedding = self.recognizer.extract_embedding(det.crop)
+                crop_b64 = encode_crop_b64(det.crop, quality=65)
+
+            faces_out.append({
+                "bbox_norm": bbox_norm,
+                "is_live": bool(is_live),
+                "liveness_score": round(float(liveness_score), 3),
+                "embedding": embedding,
+                "crop_b64": crop_b64,
+            })
+
+        return {
+            "worker_ms": int((time.perf_counter() - t0) * 1000),
+            "faces_count": len(faces_out),
+            "faces": faces_out,
+        }
 
     def enroll_student_embedding(self, student_id: str, pose_label: str, embedding: list) -> Optional[dict]:
         try:
@@ -172,7 +223,6 @@ class AttendanceAIOrchestrator:
             sess_map[student_id] = entry
             self._send_presence_heartbeat(session_id, student_id, camera_id, entry)
         elif not entry["in_frame"]:
-            # Student re-entered the frame -> start a new From-To interval
             entry["in_frame"] = True
             entry["interval_start_ts"] = now
             entry["last_seen_ts"] = now
@@ -199,12 +249,6 @@ class AttendanceAIOrchestrator:
                         "end": ts_to_iso(entry["last_seen_ts"]),
                     })
                     entry["in_frame"] = False
-                    logger.info(
-                        "%s left frame in session %s (total in-frame: %s)",
-                        entry["student_name"],
-                        session_id,
-                        fmt_mmss(int(entry["completed_seconds"])),
-                    )
                     self._send_presence_heartbeat(session_id, sid, camera_id, entry)
 
     def _flush_session_presence(self, session_id: str, camera_id: str) -> None:
@@ -249,7 +293,8 @@ class AttendanceAIOrchestrator:
                     self._last_frame_ts[cam_id] = ts
 
                     ai_frame = enhance_classroom_lighting(frame)
-                    detections = self.detector.detect(ai_frame, insightface_app=self.recognizer.app)
+                    with self._inference_lock:
+                        detections = self.detector.detect(ai_frame, insightface_app=self.recognizer.app)
                     tracks = self.trackers[cam_id].update([d.bbox for d in detections])
 
                     overlays = []
@@ -283,7 +328,8 @@ class AttendanceAIOrchestrator:
                                 except Exception:
                                     pass
                             else:
-                                embedding = det.embedding or self.recognizer.extract_embedding(det.crop)
+                                with self._inference_lock:
+                                    embedding = det.embedding or self.recognizer.extract_embedding(det.crop)
                                 if embedding:
                                     probe = self._submit_embedding_match(
                                         session_id=session_id,
