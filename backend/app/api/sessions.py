@@ -497,6 +497,40 @@ async def mobile_scan_frame(
         "session": state_bundle["session"],
     }
 
+@router.post("/mobile-extract-embedding")
+async def mobile_extract_embedding(
+    payload: MobileScanFrameRequest,
+    current_user: User = Depends(require_roles(["teacher", "admin"])),
+):
+    """Extract a single 512-D ArcFace embedding from a phone camera frame via AI_WORKER_URL."""
+    worker_res = await _call_worker_extract_faces(payload.image_b64)
+    raw_faces = worker_res.get("faces", [])
+    if not raw_faces:
+        raise HTTPException(
+            status_code=422,
+            detail="No clear face detected in frame. Center the student's face in good lighting and try again.",
+        )
+
+    valid_faces = [
+        f for f in raw_faces
+        if f.get("is_live", True) and isinstance(f.get("embedding"), list) and len(f["embedding"]) == 512
+    ]
+    if not valid_faces:
+        raise HTTPException(
+            status_code=422,
+            detail="Face failed passive liveness check or vector extraction. Face the camera directly in clear lighting.",
+        )
+
+    def _bbox_area(face: dict) -> float:
+        x1, y1, x2, y2 = face.get("bbox_norm", [0, 0, 0, 0])
+        return max(0.0, float(x2) - float(x1)) * max(0.0, float(y2) - float(y1))
+
+    best = max(valid_faces, key=_bbox_area)
+    return {
+        "embedding": best["embedding"],
+        "liveness_score": best.get("liveness_score", 1.0),
+        "worker_ms": worker_res.get("worker_ms", 0),
+    }
 
 @router.post("/ai-ingest")
 async def ingest_ai_detection(
